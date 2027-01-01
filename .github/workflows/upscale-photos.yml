@@ -114,6 +114,7 @@ jobs:
       - name: Upscale shard
         run: |
           set -e
+          chmod +x /tmp/work/engines/realesrgan-ncnn-vulkan
           mkdir -p /tmp/work/in_shard /tmp/work/sr4x /tmp/work/png
           python3 - <<'PY'
           import json, shutil, os
