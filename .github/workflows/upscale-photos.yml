@@ -1,0 +1,110 @@
+name: Upscale Photos (ALH Chaogaoqing 2x)
+
+on:
+  workflow_dispatch:
+  push:
+    paths: ['input_images/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upscale-photos-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  MODEL_URL: https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth
+  MODEL_SHA256: 4fa0d38905f75ac06eb49a7951b426670021be3018265fd191d2125df9d682f1
+  ENGINE_URL: https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesrgan-ncnn-vulkan-20220424-ubuntu.zip
+
+jobs:
+  upscale:
+    name: 50% prescale + 2x super-res (Real-ESRGAN x4plus) -> PNG
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libvulkan1 mesa-vulkan-drivers vulkan-tools unzip 2>&1 | tail -3
+          python3 -m pip install --quiet --upgrade pillow
+          python3 -c "import PIL; print('Pillow', PIL.__version__)"
+
+      - name: Fetch ALH model (RealESRGAN x4plus)
+        run: |
+          curl -fsSL --retry 3 -o /tmp/RealESRGAN_x4plus.pth "$MODEL_URL"
+          echo "$MODEL_SHA256  /tmp/RealESRGAN_x4plus.pth" | sha256sum -c -
+          mkdir -p engines/models
+          cp ALHProMobile/Assets/models/upx/realesrgan-x4plus.param engines/models/
+          cp ALHProMobile/Assets/models/upx/realesrgan-x4plus.bin engines/models/
+
+      - name: Fetch ncnn engine
+        run: |
+          mkdir -p /tmp/engine && cd /tmp/engine
+          curl -fsSL --retry 3 -o engine.zip "$ENGINE_URL"
+          ls -la engine.zip
+          unzip -o -q engine.zip || true
+          find . -maxdepth 3 -type f | head -30
+          ENGINE=$(find . -name 'realesrgan-ncnn-vulkan' -type f | head -1)
+          echo "ENGINE=$ENGINE"
+          if [ -z "$ENGINE" ]; then echo "no engine found"; exit 1; fi
+          cp "$ENGINE" /workspace/engines/ && chmod +x /workspace/engines/realesrgan-ncnn-vulkan
+          ls -la /workspace/engines/
+
+      - name: Vulkan devices
+        run: |
+          (which vulkaninfo >/dev/null 2>&1 && vulkaninfo --summary 2>&1 | head -25) || echo "vulkaninfo unavailable"
+
+      - name: Prescale 50% then 2x upscale
+        run: |
+          mkdir -p out/_scaled out/_sr4x out
+          python3 - <<'PY'
+          import glob, os
+          from PIL import Image
+          srcs = sorted(glob.glob('input_images/*'))
+          assert srcs, 'input_images is empty'
+          for p in srcs:
+              im = Image.open(p).convert('RGB')
+              w, h = im.size
+              tw, th = max(1, w // 2), max(1, h // 2)
+              name = os.path.basename(p)
+              im.resize((tw, th), Image.LANCZOS).save('out/_scaled/%s.png' % name)
+          print('prescaled %d images to 50%%' % len(srcs))
+          PY
+          BIN=/workspace/engines/realesrgan-ncnn-vulkan
+          MODEL_DIR=/workspace/engines/models
+          # -s 4 为模型原生倍率；-t 256 分块以控制 CPU/Vulkan 内存占用
+          "$BIN" -i out/_scaled -o out/_sr4x -m "$MODEL_DIR" -n realesrgan-x4plus -s 4 -t 128 -j 2:2:2 -f png
+          echo "---- infer done ----"
+          ls out/_sr4x | head -3; ls out/_sr4x | wc -l
+          python3 - <<'PY'
+          import glob, os
+          from PIL import Image
+          srcs = sorted(glob.glob('out/_sr4x/*'))
+          n = 0
+          for p in srcs:
+              im = Image.open(p).convert('RGB')
+              w, h = im.size
+              target = (w * 2 // 4, h * 2 // 4)
+              base = os.path.basename(p).rsplit('.', 1)[0]
+              im.resize(target, Image.LANCZOS).save('out/%s.png' % base)
+              n += 1
+          print('wrote', n, 'png')
+          PY
+          python3 - <<'PY'
+          from PIL import Image
+          import glob
+          for p in sorted(glob.glob('out/*.png'))[:3]:
+              print(p, Image.open(p).size)
+          PY
+
+      - name: Upload PNG artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: upscale-2x-png
+          path: out/*.png
+          if-no-files-found: error
+          retention-days: 30
