@@ -20,7 +20,7 @@ jobs:
   prepare:
     runs-on: ubuntu-latest
     outputs:
-      matrix: ${{ steps.shards.outputs.matrix }}
+      shards: ${{ steps.shard.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
       - name: Setup deps
@@ -72,35 +72,28 @@ jobs:
           if-no-files-found: error
           retention-days: 3
       - name: Build shard matrix
-        id: shards
+        id: shard
         run: |
           python3 - <<'PY'
           import glob, os, json
-          files = sorted(glob.glob('/tmp/work/scaled/*'))
-          files = [os.path.basename(f) for f in files]
+          files = sorted(os.path.basename(f) for f in glob.glob('/tmp/work/scaled/*'))
           n = 8
           chunks = [files[i::n] for i in range(n)]
           matrix = {'include': [{'shard': i, 'files': chunks[i]} for i in range(n) if chunks[i]]}
+          open('/tmp/matrix.json', 'w').write(json.dumps(matrix))
           print(json.dumps(matrix))
           PY
-          echo "matrix=$(python3 -c '
-          import glob, os, json
-          files = sorted(os.path.basename(f) for f in glob.glob(\"/tmp/work/scaled/*\"))
-          n = 8
-          chunks = [files[i::n] for i in range(n)]
-          matrix = {\"include\": [{\"shard\": i, \"files\": chunks[i]} for i in range(n) if chunks[i]]}
-          print(json.dumps(matrix))
-          ')" >> $GITHUB_OUTPUT
+          echo "matrix=$(cat /tmp/matrix.json)" >> $GITHUB_OUTPUT
 
   upscale:
     needs: prepare
-    name: Shard ${{ matrix.shard }} (CPU, 4x model -> 2x)
+    name: Shard ${{ matrix.shard }}
     runs-on: ubuntu-latest
     timeout-minutes: 350
     strategy:
       fail-fast: false
       max-parallel: 8
-      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+      matrix: ${{ fromJson(needs.prepare.outputs.shards) }}
     steps:
       - uses: actions/checkout@v4
       - name: Setup deps
@@ -113,24 +106,34 @@ jobs:
         with:
           name: prep-bundle
           path: /tmp/work
-      - name: Upscale shard ${{ matrix.shard }}
+      - name: Write shard file list
+        run: |
+          echo "${{ toJSON(matrix.files) }}" > /tmp/shard.json
+          python3 -c "import json;print(len(json.load(open('/tmp/shard.json'))))"
+      - name: Upscale shard
         run: |
           set -e
           mkdir -p /tmp/work/in_shard /tmp/work/sr4x /tmp/work/png
-          cd /tmp/work/in_shard
-          for f in '${{ join(matrix.files, " ") }}'; do cp "/tmp/work/scaled/$f" .; done
-          ls | wc -l
+          python3 - <<'PY'
+          import json, shutil, os
+          files = json.load(open('/tmp/shard.json'))
+          for f in files:
+              shutil.copy('/tmp/work/scaled/%s' % f, '/tmp/work/in_shard/%s' % f)
+          print('shard files', len(files))
+          PY
           /tmp/work/engines/realesrgan-ncnn-vulkan -i /tmp/work/in_shard -o /tmp/work/sr4x \
             -m /tmp/work/engines/models -n realesrgan-x4plus -s 4 -t 128 -j 2:2:2 -f png
           python3 - <<'PY'
           import glob, os
           from PIL import Image
+          n = 0
           for p in sorted(glob.glob('/tmp/work/sr4x/*')):
               im = Image.open(p).convert('RGB')
               w, h = im.size
               im.resize((w * 2 // 4, h * 2 // 4), Image.LANCZOS).save(
                   '/tmp/work/png/%s.png' % os.path.basename(p).rsplit('.', 1)[0])
-          print('wrote', len(glob.glob('/tmp/work/png/*.png')), 'png')
+              n += 1
+          print('wrote', n, 'png')
           PY
       - name: Upload shard PNGs
         uses: actions/upload-artifact@v4
