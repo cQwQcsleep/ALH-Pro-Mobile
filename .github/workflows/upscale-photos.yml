@@ -107,9 +107,10 @@ jobs:
           name: prep-bundle
           path: /tmp/work
       - name: Write shard file list
+        env:
+          FILES_JSON: ${{ toJSON(matrix.files) }}
         run: |
-          echo "${{ toJSON(matrix.files) }}" > /tmp/shard.json
-          python3 -c "import json;print(len(json.load(open('/tmp/shard.json'))))"
+          python3 -c "import json,os; open('/tmp/shard.json','w').write(os.environ['FILES_JSON']); print(len(json.load(open('/tmp/shard.json'))))"
       - name: Upscale shard
         run: |
           set -e
