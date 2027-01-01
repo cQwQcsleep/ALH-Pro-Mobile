@@ -1,15 +1,15 @@
-name: Upscale Photos (ALH Chaogaoqing 2x)
+name: Upscale Photos (ALH Chaogaoqing 2x, batch)
 
 on:
   workflow_dispatch:
-  push:
-    paths: ['input_images/**']
+  schedule:
+    - cron: '0 0 * * *'
 
 permissions:
   contents: read
 
 concurrency:
-  group: upscale-photos-${{ github.ref }}
+  group: upscale-photos-batch
   cancel-in-progress: false
 
 env:
@@ -18,10 +18,10 @@ env:
   ENGINE_URL: https://github.com/xinntao/Real-ESRGAN-ncnn-vulkan/releases/download/v0.2.0/realesrgan-ncnn-vulkan-v0.2.0-ubuntu.zip
 
 jobs:
-  upscale:
-    name: 50% prescale + 2x super-res (Real-ESRGAN x4plus) -> PNG
+  batch-upscale:
+    name: Batch 50% prescale + 2x super-res -> PNG
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 330
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -30,81 +30,81 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq libvulkan1 mesa-vulkan-drivers vulkan-tools unzip 2>&1 | tail -3
-          python3 -m pip install --quiet --upgrade pillow
+          python3 -m pip install --quiet --break-system-packages --upgrade pillow
           python3 -c "import PIL; print('Pillow', PIL.__version__)"
 
       - name: Fetch ALH model (RealESRGAN x4plus)
         run: |
           curl -fsSL --retry 3 -o /tmp/RealESRGAN_x4plus.pth "$MODEL_URL"
           echo "$MODEL_SHA256  /tmp/RealESRGAN_x4plus.pth" | sha256sum -c -
-          mkdir -p engines/models
-          cp ALHProMobile/Assets/models/upx/realesrgan-x4plus.param engines/models/
-          cp ALHProMobile/Assets/models/upx/realesrgan-x4plus.bin engines/models/
+          mkdir -p /tmp/work/engines/models /tmp/work/out
+          cp ALHProMobile/Assets/models/upx/realesrgan-x4plus.param /tmp/work/engines/models/
+          cp ALHProMobile/Assets/models/upx/realesrgan-x4plus.bin /tmp/work/engines/models/
+          ls -la /tmp/work/engines/models/
 
       - name: Fetch ncnn engine
         run: |
-          mkdir -p /tmp/engine && cd /tmp/engine
+          mkdir -p /tmp/engine /tmp/work/engines
+          cd /tmp/engine
           curl -fsSL --retry 3 -o engine.zip "$ENGINE_URL"
-          ls -la engine.zip
-          unzip -o -q engine.zip || true
-          find . -maxdepth 3 -type f | head -30
+          unzip -o -q engine.zip
           ENGINE=$(find . -name 'realesrgan-ncnn-vulkan' -type f | head -1)
-          echo "ENGINE=$ENGINE"
-          if [ -z "$ENGINE" ]; then echo "no engine found"; exit 1; fi
-          cp "$ENGINE" /workspace/engines/ && chmod +x /workspace/engines/realesrgan-ncnn-vulkan
-          ls -la /workspace/engines/
+          test -n "$ENGINE" || { echo "engine not found"; exit 1; }
+          cp "$ENGINE" /tmp/work/engines/realesrgan-ncnn-vulkan
+          chmod +x /tmp/work/engines/realesrgan-ncnn-vulkan
+          ls -la /tmp/work/engines/
 
       - name: Vulkan devices
         run: |
-          (which vulkaninfo >/dev/null 2>&1 && vulkaninfo --summary 2>&1 | head -25) || echo "vulkaninfo unavailable"
+          (vulkaninfo --summary 2>&1 | head -30) || echo "vulkaninfo unavailable"
 
-      - name: Prescale 50% then 2x upscale
+      - name: Prescale 50% then 2x upscale (batch)
         run: |
-          mkdir -p out/_scaled out/_sr4x out
+          set -e
+          WORK=/tmp/work
+          mkdir -p $WORK/out/_scaled $WORK/out/_sr4x $WORK/out/png
           python3 - <<'PY'
           import glob, os
           from PIL import Image
           srcs = sorted(glob.glob('input_images/*'))
           assert srcs, 'input_images is empty'
+          os.makedirs('/tmp/work/out/_scaled', exist_ok=True)
           for p in srcs:
               im = Image.open(p).convert('RGB')
               w, h = im.size
               tw, th = max(1, w // 2), max(1, h // 2)
-              name = os.path.basename(p)
-              im.resize((tw, th), Image.LANCZOS).save('out/_scaled/%s.png' % name)
+              im.resize((tw, th), Image.LANCZOS).save('/tmp/work/out/_scaled/%s.png' % os.path.basename(p))
           print('prescaled %d images to 50%%' % len(srcs))
           PY
-          BIN=/workspace/engines/realesrgan-ncnn-vulkan
-          MODEL_DIR=/workspace/engines/models
-          # -s 4 为模型原生倍率；-t 256 分块以控制 CPU/Vulkan 内存占用
-          "$BIN" -i out/_scaled -o out/_sr4x -m "$MODEL_DIR" -n realesrgan-x4plus -s 4 -t 128 -j 2:2:2 -f png
-          echo "---- infer done ----"
-          ls out/_sr4x | head -3; ls out/_sr4x | wc -l
+          /tmp/work/engines/realesrgan-ncnn-vulkan -i $WORK/out/_scaled -o $WORK/out/_sr4x -m $WORK/engines/models -n realesrgan-x4plus -s 4 -t 128 -j 2:2:2 -f png
           python3 - <<'PY'
           import glob, os
           from PIL import Image
-          srcs = sorted(glob.glob('out/_sr4x/*'))
+          srcs = sorted(glob.glob('/tmp/work/out/_sr4x/*'))
+          os.makedirs('/tmp/work/out/png', exist_ok=True)
           n = 0
           for p in srcs:
               im = Image.open(p).convert('RGB')
               w, h = im.size
-              target = (w * 2 // 4, h * 2 // 4)
-              base = os.path.basename(p).rsplit('.', 1)[0]
-              im.resize(target, Image.LANCZOS).save('out/%s.png' % base)
+              im.resize((w * 2 // 4, h * 2 // 4), Image.LANCZOS).save('/tmp/work/out/png/%s.png' % os.path.basename(p).rsplit('.', 1)[0])
               n += 1
           print('wrote', n, 'png')
           PY
           python3 - <<'PY'
           from PIL import Image
           import glob
-          for p in sorted(glob.glob('out/*.png'))[:3]:
+          for p in sorted(glob.glob('/tmp/work/out/png/*.png'))[:3]:
               print(p, Image.open(p).size)
           PY
+
+      - name: Zip results
+        run: |
+          cd /tmp/work/out && zip -q -r upscale-2x-png.zip png && ls -la upscale-2x-png.zip
 
       - name: Upload PNG artifacts
         uses: actions/upload-artifact@v4
         with:
           name: upscale-2x-png
-          path: out/*.png
+          path: /tmp/work/out/upscale-2x-png.zip
           if-no-files-found: error
           retention-days: 30
